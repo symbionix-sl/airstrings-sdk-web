@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-24
+
+### Fixed
+- `strings:updated` now fires when strings load from the on-device cache, at startup and in `setLocale`. Before, a view that subscribed to the event could keep showing key names, or the previous language, when the server had no newer bundle.
+- Overlapping `setLocale` calls keep the last requested locale. Before, a slower earlier call could overwrite it with its own strings.
+
 ## [1.3.0] - 2026-09-17
 
 ### Changed

@@ -178,21 +178,27 @@ export class AirStrings {
   }
 
   async setLocale(bcp47: string): Promise<void> {
+    const previousLocale = this.currentLocale
+    const previousRevision = this.currentRevision
     this.currentLocale = bcp47
 
     const cached = await this.store.load(this.config.projectId, this.config.environmentId, bcp47)
+    if (bcp47 !== this.currentLocale) return
     if (cached) {
       const bundle = parseBundle(cached.json)
       if (bundle) {
         const error = await verifyBundle(bundle, this.config.publicKeys)
+        const trusted = error ? false : await this.computeTrust(bundle)
+        if (bcp47 !== this.currentLocale) return
         if (error) {
           this.logger('error', `Cached bundle verification failed for ${bcp47}`, { code: error.code })
-          await this.store.delete(this.config.projectId, this.config.environmentId, bcp47)
           this.clearStrings()
+          await this.store.delete(this.config.projectId, this.config.environmentId, bcp47)
         } else {
-          const trusted = await this.computeTrust(bundle)
           this.applyBundle(bundle, trusted)
+          this.ready = true
           this.cachedETags.set(bcp47, cached.etag ?? '')
+          if (previousLocale !== bcp47 || previousRevision !== bundle.revision) this.emitCachedUpdate(bundle)
         }
       }
     } else {
@@ -313,26 +319,38 @@ export class AirStrings {
   }
 
   private async loadCachedBundle(): Promise<void> {
-    const cached = await this.store.load(this.config.projectId, this.config.environmentId, this.currentLocale)
+    const locale = this.currentLocale
+    const cached = await this.store.load(this.config.projectId, this.config.environmentId, locale)
     if (!cached) return
 
     const bundle = parseBundle(cached.json)
     if (!bundle) {
-      await this.store.delete(this.config.projectId, this.config.environmentId, this.currentLocale)
+      await this.store.delete(this.config.projectId, this.config.environmentId, locale)
       return
     }
 
     const error = await verifyBundle(bundle, this.config.publicKeys)
     if (error) {
       this.logger('error', 'Cached bundle verification failed, clearing cache')
-      await this.store.delete(this.config.projectId, this.config.environmentId, this.currentLocale)
+      await this.store.delete(this.config.projectId, this.config.environmentId, locale)
       return
     }
 
     const trusted = await this.computeTrust(bundle)
+    if (locale !== this.currentLocale) return
     this.applyBundle(bundle, trusted)
     this.ready = true
-    this.cachedETags.set(this.currentLocale, cached.etag ?? '')
+    this.cachedETags.set(locale, cached.etag ?? '')
+    this.emitCachedUpdate(bundle)
+  }
+
+  private emitCachedUpdate(bundle: StringBundle): void {
+    try {
+      this.emitter.emit('strings:updated', { locale: bundle.locale, revision: bundle.revision })
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error))
+      this.logger('error', `strings:updated handler failed: ${err.message}`, { stack: err.stack })
+    }
   }
 
   private async seedLocale(locale: string): Promise<void> {

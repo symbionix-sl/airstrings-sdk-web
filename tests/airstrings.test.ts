@@ -192,6 +192,137 @@ describe('AirStrings', () => {
     expect(updates[0]!.revision).toBe(1)
   })
 
+  it('emits strings:updated when cached strings load on init and on setLocale', async () => {
+    const privateKey = ed.utils.randomPrivateKey()
+    const publicKey = await ed.getPublicKeyAsync(privateKey)
+    const en = await makeSignedBundleJSON(privateKey, publicKey, { revision: 3 })
+    const es = await makeSignedBundleJSON(privateKey, publicKey, {
+      locale: 'es',
+      revision: 7,
+      strings: { greeting: { value: '¡Hola!', format: 'text' } },
+    })
+
+    fetchMock.mockImplementation(async (url: string) =>
+      String(url).includes('/v1/sdk/bootstrap')
+        ? new Response(JSON.stringify({ cdn_base_url: 'https://cdn.airstrings.com' }), { status: 200 })
+        : new Response(null, { status: 304 }))
+
+    const store = new MemoryStore()
+    await store.save('proj_test12345678', 'env_test12345678', 'en', { json: en.json, etag: '"rev:3"' })
+    await store.save('proj_test12345678', 'env_test12345678', 'es', { json: es.json, etag: '"rev:7"' })
+
+    const airstrings = new AirStrings(makeConfig({ publicKeys: [toBase64(publicKey)], store }))
+    const seen: string[] = []
+    airstrings.on('strings:updated', ({ locale, revision }) => {
+      seen.push(`${locale}:${revision}:${airstrings.t('greeting')}:${airstrings.isReady}`)
+      throw new Error('handler failure')
+    })
+
+    await airstrings.whenReady()
+    expect(seen).toEqual(['en:3:Hello!:true'])
+
+    await airstrings.setLocale('es')
+    expect(seen).toEqual(['en:3:Hello!:true', 'es:7:¡Hola!:true'])
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    await airstrings.setLocale('es')
+    expect(seen).toHaveLength(2)
+  })
+
+  it('keeps the last requested locale when setLocale calls overlap', async () => {
+    const privateKey = ed.utils.randomPrivateKey()
+    const publicKey = await ed.getPublicKeyAsync(privateKey)
+    const en = await makeSignedBundleJSON(privateKey, publicKey)
+    const es = await makeSignedBundleJSON(privateKey, publicKey, {
+      locale: 'es',
+      strings: { greeting: { value: '¡Hola!', format: 'text' } },
+    })
+
+    fetchMock.mockImplementation(async (url: string) =>
+      String(url).includes('/v1/sdk/bootstrap')
+        ? new Response(JSON.stringify({ cdn_base_url: 'https://cdn.airstrings.com' }), { status: 200 })
+        : new Response(null, { status: 304 }))
+
+    const store = new MemoryStore()
+    await store.save('proj_test12345678', 'env_test12345678', 'en', { json: en.json, etag: '"rev:1"' })
+    await store.save('proj_test12345678', 'env_test12345678', 'es', { json: es.json, etag: '"rev:1"' })
+
+    const airstrings = new AirStrings(makeConfig({ publicKeys: [toBase64(publicKey)], store }))
+    await airstrings.whenReady()
+
+    const load = store.load.bind(store)
+    vi.spyOn(store, 'load').mockImplementation(async (projectId, environmentId, locale) => {
+      if (locale === 'es') await new Promise(resolve => setTimeout(resolve, 50))
+      return load(projectId, environmentId, locale)
+    })
+    const shown: string[] = []
+    airstrings.on('strings:updated', ({ locale }) => shown.push(`${locale}:${airstrings.t('greeting')}`))
+
+    await Promise.all([airstrings.setLocale('es'), airstrings.setLocale('en')])
+
+    expect(airstrings.locale).toBe('en')
+    expect(airstrings.t('greeting')).toBe('Hello!')
+    expect(shown).toEqual(['en:Hello!'])
+  })
+
+  it('is ready when setLocale serves cached strings before init finishes', async () => {
+    const privateKey = ed.utils.randomPrivateKey()
+    const publicKey = await ed.getPublicKeyAsync(privateKey)
+    const en = await makeSignedBundleJSON(privateKey, publicKey)
+    const es = await makeSignedBundleJSON(privateKey, publicKey, {
+      locale: 'es',
+      strings: { greeting: { value: '¡Hola!', format: 'text' } },
+    })
+
+    fetchMock.mockImplementation(() => new Promise(() => undefined))
+
+    const store = new MemoryStore()
+    await store.save('proj_test12345678', 'env_test12345678', 'en', { json: en.json, etag: '"rev:1"' })
+    await store.save('proj_test12345678', 'env_test12345678', 'es', { json: es.json, etag: '"rev:1"' })
+
+    const airstrings = new AirStrings(makeConfig({ publicKeys: [toBase64(publicKey)], store }))
+    const shown = new Promise<string>((resolve) => {
+      airstrings.on('strings:updated', () => resolve(`${airstrings.t('greeting')}:${airstrings.isReady}`))
+    })
+    void airstrings.setLocale('es')
+
+    expect(await shown).toBe('¡Hola!:true')
+  })
+
+  it('an invalid cached bundle does not clear strings of a newer locale', async () => {
+    const privateKey = ed.utils.randomPrivateKey()
+    const publicKey = await ed.getPublicKeyAsync(privateKey)
+    const en = await makeSignedBundleJSON(privateKey, publicKey)
+    const es = await makeSignedBundleJSON(ed.utils.randomPrivateKey(), publicKey, { locale: 'es' })
+
+    fetchMock.mockImplementation(async (url: string) =>
+      String(url).includes('/v1/sdk/bootstrap')
+        ? new Response(JSON.stringify({ cdn_base_url: 'https://cdn.airstrings.com' }), { status: 200 })
+        : new Response(null, { status: 304 }))
+
+    const store = new MemoryStore()
+    await store.save('proj_test12345678', 'env_test12345678', 'en', { json: en.json, etag: '"rev:1"' })
+    await store.save('proj_test12345678', 'env_test12345678', 'es', { json: es.json, etag: '"rev:1"' })
+    const airstrings = new AirStrings(makeConfig({ publicKeys: [toBase64(publicKey)], store }))
+    await airstrings.whenReady()
+
+    let finishDelete = (): void => undefined
+    const deleting = new Promise<void>((started) => {
+      vi.spyOn(store, 'delete').mockImplementation(() => {
+        started()
+        return new Promise<void>((resolve) => { finishDelete = resolve })
+      })
+    })
+    const outdated = airstrings.setLocale('es')
+    await deleting
+    await airstrings.setLocale('en')
+    finishDelete()
+    await outdated
+
+    expect(airstrings.locale).toBe('en')
+    expect(airstrings.t('greeting')).toBe('Hello!')
+  })
+
   it('anti-downgrade: ignores stale bundles', async () => {
     const privateKey = ed.utils.randomPrivateKey()
     const publicKey = await ed.getPublicKeyAsync(privateKey)
